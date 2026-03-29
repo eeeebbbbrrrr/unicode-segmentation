@@ -8,10 +8,8 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
-use core::cmp;
-use core::iter::Filter;
-
 use crate::tables::word::WordCat;
+use core::cmp;
 
 /// An iterator over the substrings of a string which, after splitting the string on
 /// [word boundaries](http://www.unicode.org/reports/tr29/#Word_Boundaries),
@@ -36,14 +34,14 @@ impl<'a> Iterator for UnicodeWords<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             WordsIter::Ascii(i) => i.next(),
-            WordsIter::Unicode(i) => i.next(),
+            WordsIter::Mixed(i) => i.next(),
         }
     }
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
             WordsIter::Ascii(i) => i.size_hint(),
-            WordsIter::Unicode(i) => i.size_hint(),
+            WordsIter::Mixed(i) => i.size_hint(),
         }
     }
 }
@@ -52,7 +50,7 @@ impl<'a> DoubleEndedIterator for UnicodeWords<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.inner {
             WordsIter::Ascii(i) => i.next_back(),
-            WordsIter::Unicode(i) => i.next_back(),
+            WordsIter::Mixed(i) => i.next_back(),
         }
     }
 }
@@ -207,6 +205,40 @@ enum RegionalState {
     Unknown,
 }
 
+/// Fast word category classification for ASCII bytes, avoiding the table lookup
+/// in `word_category()`. Returns the same `WordCat` that `word_category(ch).2`
+/// would for any character where `ch.is_ascii()`.
+#[inline(always)]
+fn ascii_word_category(b: u8) -> WordCat {
+    use crate::tables::word as wd;
+    match b {
+        b'A'..=b'Z' | b'a'..=b'z' => wd::WC_ALetter,
+        b'0'..=b'9' => wd::WC_Numeric,
+        b'\'' => wd::WC_Single_Quote,
+        b'"' => wd::WC_Double_Quote,
+        b'.' => wd::WC_MidNumLet,
+        b':' => wd::WC_MidLetter,
+        b',' | b';' => wd::WC_MidNum,
+        b'_' => wd::WC_ExtendNumLet,
+        b' ' => wd::WC_WSegSpace,
+        b'\r' => wd::WC_CR,
+        b'\n' => wd::WC_LF,
+        0x0B | 0x0C => wd::WC_Newline,
+        _ => wd::WC_Any,
+    }
+}
+
+/// Classify a character's word break category, using the fast ASCII path when possible.
+#[inline(always)]
+fn word_category_of(ch: char) -> WordCat {
+    if ch.is_ascii() {
+        ascii_word_category(ch as u8)
+    } else {
+        use crate::tables::word as wd;
+        wd::word_category(ch).2
+    }
+}
+
 fn is_emoji(ch: char) -> bool {
     use crate::tables::emoji;
     emoji::emoji_category(ch).2 == emoji::EmojiCat::EC_Extended_Pictographic
@@ -247,7 +279,7 @@ impl<'a> Iterator for UWordBounds<'a> {
             let prev_zwj = cat == wd::WC_ZWJ;
             // if there's a category cached, grab it
             cat = match self.cat {
-                None => wd::word_category(ch).2,
+                None => word_category_of(ch),
                 _ => self.cat.take().unwrap(),
             };
             take_cat = true;
@@ -282,7 +314,7 @@ impl<'a> Iterator for UWordBounds<'a> {
             // state enum; the state enum represents the last non-zwj state encountered.
             // When prev_zwj is true, for the purposes of WB3c, we are in the Zwj state,
             // however we are in the previous state for the purposes of all other rules.
-            if prev_zwj && is_emoji(ch) {
+            if prev_zwj && !ch.is_ascii() && is_emoji(ch) {
                 state = Emoji;
                 continue;
             }
@@ -422,7 +454,7 @@ impl<'a> Iterator for UWordBounds<'a> {
                     }
                     _ => break, // rewind (in if statement below)
                 },
-            }
+            };
         }
 
         if let FormatExtend(t) = state {
@@ -477,7 +509,7 @@ impl<'a> DoubleEndedIterator for UWordBounds<'a> {
 
             // if there's a category cached, grab it
             cat = match self.catb {
-                None => wd::word_category(ch).2,
+                None => word_category_of(ch),
                 _ => self.catb.take().unwrap(),
             };
             take_cat = true;
@@ -511,7 +543,7 @@ impl<'a> DoubleEndedIterator for UWordBounds<'a> {
             // Don't use `continue` in this match without updating `catb`
             state = match state {
                 Start | FormatExtend(AcceptAny) => match cat {
-                    _ if is_emoji(ch) => Zwj,
+                    _ if !ch.is_ascii() && is_emoji(ch) => Zwj,
                     wd::WC_ALetter => Letter, // rule WB5, WB7, WB10, WB13b
                     wd::WC_Hebrew_Letter => HLetter, // rule WB5, WB7, WB7c, WB10, WB13b
                     wd::WC_Numeric => Numeric, // rule WB8, WB9, WB11, WB13b
@@ -614,7 +646,7 @@ impl<'a> DoubleEndedIterator for UWordBounds<'a> {
                             let count = self.string[..previdx]
                                 .chars()
                                 .rev()
-                                .map(|c| wd::word_category(c).2)
+                                .map(word_category_of)
                                 .filter(|&c| {
                                     !(c == wd::WC_ZWJ || c == wd::WC_Extend || c == wd::WC_Format)
                                 })
@@ -639,7 +671,7 @@ impl<'a> DoubleEndedIterator for UWordBounds<'a> {
                     }
                 },
                 Emoji => {
-                    if is_emoji(ch) {
+                    if !ch.is_ascii() && is_emoji(ch) {
                         // rule WB3c
                         Zwj
                     } else {
@@ -655,7 +687,7 @@ impl<'a> DoubleEndedIterator for UWordBounds<'a> {
                     RequireHLetter if cat == wd::WC_Hebrew_Letter => HLetter, // rule WB7b
                     _ => break,                                         // backtrack will happens
                 },
-            }
+            };
         }
 
         if let FormatExtend(t) = state {
@@ -708,11 +740,10 @@ impl<'a> UWordBounds<'a> {
 
     #[inline]
     fn get_next_cat(&self, idx: usize) -> Option<WordCat> {
-        use crate::tables::word as wd;
         let nidx = idx + self.string[idx..].chars().next().unwrap().len_utf8();
         if nidx < self.string.len() {
             let nch = self.string[nidx..].chars().next().unwrap();
-            Some(wd::word_category(nch).2)
+            Some(word_category_of(nch))
         } else {
             None
         }
@@ -720,10 +751,9 @@ impl<'a> UWordBounds<'a> {
 
     #[inline]
     fn get_prev_cat(&self, idx: usize) -> Option<WordCat> {
-        use crate::tables::word as wd;
         if idx > 0 {
             let nch = self.string[..idx].chars().next_back().unwrap();
-            Some(wd::word_category(nch).2)
+            Some(word_category_of(nch))
         } else {
             None
         }
@@ -762,8 +792,9 @@ struct AsciiWordBoundIter<'a> {
 }
 
 impl<'a> AsciiWordBoundIter<'a> {
-    pub fn new(s: &'a str) -> Self {
-        AsciiWordBoundIter { rest: s, offset: 0 }
+    #[cfg(test)]
+    fn new(s: &'a str) -> Self {
+        Self { rest: s, offset: 0 }
     }
 
     #[inline]
@@ -921,41 +952,483 @@ impl<'a> DoubleEndedIterator for AsciiWordBoundIter<'a> {
     }
 }
 
-#[inline]
-fn ascii_word_ok(t: &(usize, &str)) -> bool {
-    has_ascii_alphanumeric(&t.1)
-}
-#[inline]
-fn unicode_word_ok(t: &(usize, &str)) -> bool {
-    has_alphanumeric(&t.1)
+/// Fused ASCII iterator that directly yields word slices (alphanumeric + underscore runs
+/// with valid infix characters), skipping non-word segments without intermediate Map/Filter.
+#[derive(Debug)]
+struct AsciiUnicodeWordsIter<'a> {
+    rest: &'a str,
 }
 
-type AsciiWordsIter<'a> = Filter<
-    core::iter::Map<AsciiWordBoundIter<'a>, fn((usize, &'a str)) -> &'a str>,
-    fn(&&'a str) -> bool,
->;
-type UnicodeWordsIter<'a> = Filter<UWordBounds<'a>, fn(&&'a str) -> bool>;
-type AsciiIndicesIter<'a> = Filter<AsciiWordBoundIter<'a>, fn(&(usize, &'a str)) -> bool>;
-type UnicodeIndicesIter<'a> = Filter<UWordBoundIndices<'a>, fn(&(usize, &'a str)) -> bool>;
+impl<'a> AsciiUnicodeWordsIter<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        AsciiUnicodeWordsIter { rest: s }
+    }
+}
+
+#[inline]
+fn take_ascii_word_front(s: &str) -> (Option<&str>, usize) {
+    let mut offset = 0;
+
+    while offset < s.len() {
+        let rest = &s[offset..];
+        let bytes = rest.as_bytes();
+        let len = bytes.len();
+
+        let mut i = 0;
+        while i < len && !AsciiWordBoundIter::is_core(bytes[i]) {
+            i += 1;
+        }
+        if i >= len {
+            return (None, s.len());
+        }
+
+        let start = i;
+        let mut has_alphanumeric = bytes[start].is_ascii_alphanumeric();
+        i += 1;
+
+        while i < len {
+            let b = bytes[i];
+            if AsciiWordBoundIter::is_core(b) {
+                has_alphanumeric |= b.is_ascii_alphanumeric();
+                i += 1;
+            } else if i + 1 < len && AsciiWordBoundIter::is_infix(b, bytes[i - 1], bytes[i + 1]) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+
+        offset += i;
+        if has_alphanumeric {
+            return (Some(&rest[start..i]), offset);
+        }
+    }
+
+    (None, s.len())
+}
+
+#[inline]
+fn first_non_ascii_byte(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii() {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn is_ascii_bridge_byte(b: u8) -> bool {
+    AsciiWordBoundIter::is_core(b) || matches!(b, b'\'' | b'.' | b',' | b';' | b':')
+}
+
+#[inline]
+fn safe_ascii_cut(prefix: &str, next_cat: WordCat) -> usize {
+    use crate::tables::word as wd;
+
+    let bytes = prefix.as_bytes();
+    let mut i = bytes.len();
+    let extend_like = matches!(next_cat, wd::WC_Extend | wd::WC_Format | wd::WC_ZWJ);
+    while i > 0 {
+        let b = bytes[i - 1];
+        if if extend_like {
+            matches!(b, b'\r' | b'\n' | 0x0B | 0x0C)
+        } else {
+            !is_ascii_bridge_byte(b)
+        } {
+            return i;
+        }
+        i -= 1;
+    }
+    0
+}
+
+impl<'a> Iterator for AsciiUnicodeWordsIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        let (word, consumed) = take_ascii_word_front(self.rest);
+        self.rest = &self.rest[consumed..];
+        word
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let slen = self.rest.len();
+        (0, Some(slen))
+    }
+}
+
+impl<'a> DoubleEndedIterator for AsciiUnicodeWordsIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a str> {
+        loop {
+            let bytes = self.rest.as_bytes();
+            let len = bytes.len();
+
+            // Skip non-core bytes from end
+            let mut end = len;
+            while end > 0 && !AsciiWordBoundIter::is_core(bytes[end - 1]) {
+                end -= 1;
+            }
+            if end == 0 {
+                self.rest = "";
+                return None;
+            }
+
+            // Scan backwards through core run + infix
+            let mut start = end - 1;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if AsciiWordBoundIter::is_core(b) {
+                    start -= 1;
+                } else {
+                    let prev = if start >= 2 { bytes[start - 2] } else { b };
+                    let next = bytes[start];
+                    if AsciiWordBoundIter::is_infix(b, prev, next) {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let word = &self.rest[start..end];
+            self.rest = &self.rest[..start];
+
+            if bytes[end - 1] != b'_' || word.as_bytes().iter().any(|&b| b.is_ascii_alphanumeric())
+            {
+                return Some(word);
+            }
+        }
+    }
+}
+
+/// Fused ASCII iterator that directly yields (byte_offset, word_slice) pairs.
+#[derive(Debug)]
+struct AsciiUnicodeWordIndicesIter<'a> {
+    rest: &'a str,
+    offset: usize,
+}
+
+impl<'a> AsciiUnicodeWordIndicesIter<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        AsciiUnicodeWordIndicesIter { rest: s, offset: 0 }
+    }
+}
+
+impl<'a> Iterator for AsciiUnicodeWordIndicesIter<'a> {
+    type Item = (usize, &'a str);
+
+    #[inline]
+    fn next(&mut self) -> Option<(usize, &'a str)> {
+        loop {
+            let bytes = self.rest.as_bytes();
+            let len = bytes.len();
+
+            let mut i = 0;
+            while i < len && !AsciiWordBoundIter::is_core(bytes[i]) {
+                i += 1;
+            }
+            if i >= len {
+                self.rest = "";
+                return None;
+            }
+
+            let start = i;
+            i += 1;
+            while i < len {
+                let b = bytes[i];
+                if AsciiWordBoundIter::is_core(b)
+                    || (i + 1 < len && AsciiWordBoundIter::is_infix(b, bytes[i - 1], bytes[i + 1]))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let word = &self.rest[start..i];
+            let pos = self.offset + start;
+            self.rest = &self.rest[i..];
+            self.offset += i;
+
+            if bytes[start] != b'_' || word.as_bytes().iter().any(|&b| b.is_ascii_alphanumeric()) {
+                return Some((pos, word));
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let slen = self.rest.len();
+        (0, Some(slen))
+    }
+}
+
+impl<'a> DoubleEndedIterator for AsciiUnicodeWordIndicesIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, &'a str)> {
+        loop {
+            let bytes = self.rest.as_bytes();
+            let len = bytes.len();
+
+            let mut end = len;
+            while end > 0 && !AsciiWordBoundIter::is_core(bytes[end - 1]) {
+                end -= 1;
+            }
+            if end == 0 {
+                self.rest = "";
+                return None;
+            }
+
+            let mut start = end - 1;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if AsciiWordBoundIter::is_core(b) {
+                    start -= 1;
+                } else {
+                    let prev = if start >= 2 { bytes[start - 2] } else { b };
+                    let next = bytes[start];
+                    if AsciiWordBoundIter::is_infix(b, prev, next) {
+                        start -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            let word = &self.rest[start..end];
+            let pos = self.offset + start;
+            self.rest = &self.rest[..start];
+
+            if bytes[end - 1] != b'_' || word.as_bytes().iter().any(|&b| b.is_ascii_alphanumeric())
+            {
+                return Some((pos, word));
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UnicodeWordsGeneralIter<'a> {
+    inner: UWordBounds<'a>,
+}
+
+impl<'a> UnicodeWordsGeneralIter<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self {
+            inner: new_word_bounds(s),
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &'a str {
+        self.inner.as_str()
+    }
+}
+
+impl<'a> Iterator for UnicodeWordsGeneralIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(segment) = self.inner.next() {
+            if has_alphanumeric_str(segment) {
+                return Some(segment);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (_, upper) = self.inner.size_hint();
+        (0, upper)
+    }
+}
+
+impl<'a> DoubleEndedIterator for UnicodeWordsGeneralIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while let Some(segment) = self.inner.next_back() {
+            if has_alphanumeric_str(segment) {
+                return Some(segment);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug)]
+enum UnicodeWordsMixedState<'a> {
+    Fast { rest: &'a str, ascii_limit: usize },
+    Fallback(UnicodeWordsGeneralIter<'a>),
+}
+
+#[derive(Debug)]
+struct UnicodeWordsMixedIter<'a> {
+    state: UnicodeWordsMixedState<'a>,
+}
+
+impl<'a> UnicodeWordsMixedIter<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self {
+            state: UnicodeWordsMixedState::Fast {
+                rest: s,
+                ascii_limit: 0,
+            },
+        }
+    }
+
+    fn fallback_iter(&mut self) -> &mut UnicodeWordsGeneralIter<'a> {
+        let rest = match self.state {
+            UnicodeWordsMixedState::Fast { rest, .. } => rest,
+            UnicodeWordsMixedState::Fallback(ref mut iter) => return iter,
+        };
+        self.state = UnicodeWordsMixedState::Fallback(new_unicode_words_general(rest));
+        match self.state {
+            UnicodeWordsMixedState::Fallback(ref mut iter) => iter,
+            UnicodeWordsMixedState::Fast { .. } => {
+                unreachable!("fallback iterator should be installed")
+            }
+        }
+    }
+}
+
+impl<'a> Iterator for UnicodeWordsMixedIter<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let (rest, ascii_limit) = match &mut self.state {
+                UnicodeWordsMixedState::Fast { rest, ascii_limit } => (*rest, *ascii_limit),
+                UnicodeWordsMixedState::Fallback(ref mut iter) => return iter.next(),
+            };
+
+            if rest.is_empty() {
+                return None;
+            }
+
+            if ascii_limit > 0 {
+                let (word, consumed) = take_ascii_word_front(&rest[..ascii_limit]);
+                self.state = UnicodeWordsMixedState::Fast {
+                    rest: &rest[consumed..],
+                    ascii_limit: ascii_limit - consumed,
+                };
+                if word.is_some() {
+                    return word;
+                }
+                continue;
+            }
+
+            if rest.is_ascii() {
+                self.state = UnicodeWordsMixedState::Fast {
+                    rest,
+                    ascii_limit: rest.len(),
+                };
+                continue;
+            }
+
+            let first_non_ascii = first_non_ascii_byte(rest);
+            let next_cat = word_category_of(rest[first_non_ascii..].chars().next().unwrap());
+            let safe_cut = safe_ascii_cut(&rest[..first_non_ascii], next_cat);
+
+            if safe_cut > 0 {
+                self.state = UnicodeWordsMixedState::Fast {
+                    rest,
+                    ascii_limit: safe_cut,
+                };
+                continue;
+            }
+
+            let mut slow = new_unicode_words_general(rest);
+            let word = slow.next();
+            self.state = UnicodeWordsMixedState::Fast {
+                rest: slow.as_str(),
+                ascii_limit: 0,
+            };
+            return word;
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.state {
+            UnicodeWordsMixedState::Fast { rest, .. } => (0, Some(rest.len())),
+            UnicodeWordsMixedState::Fallback(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for UnicodeWordsMixedIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.fallback_iter().next_back()
+    }
+}
+
+#[derive(Debug)]
+struct UnicodeWordIndicesGeneralIter<'a> {
+    inner: UWordBoundIndices<'a>,
+}
+
+impl<'a> Iterator for UnicodeWordIndicesGeneralIter<'a> {
+    type Item = (usize, &'a str);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some((idx, segment)) = self.inner.next() {
+            if has_alphanumeric_str(segment) {
+                return Some((idx, segment));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (_, upper) = self.inner.size_hint();
+        (0, upper)
+    }
+}
+
+impl<'a> DoubleEndedIterator for UnicodeWordIndicesGeneralIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        while let Some((idx, segment)) = self.inner.next_back() {
+            if has_alphanumeric_str(segment) {
+                return Some((idx, segment));
+            }
+        }
+        None
+    }
+}
 
 #[derive(Debug)]
 enum WordsIter<'a> {
-    Ascii(AsciiWordsIter<'a>),
-    Unicode(UnicodeWordsIter<'a>),
+    Ascii(AsciiUnicodeWordsIter<'a>),
+    Mixed(UnicodeWordsMixedIter<'a>),
 }
 
 #[derive(Debug)]
 enum IndicesIter<'a> {
-    Ascii(AsciiIndicesIter<'a>),
-    Unicode(UnicodeIndicesIter<'a>),
+    Ascii(AsciiUnicodeWordIndicesIter<'a>),
+    Unicode(UnicodeWordIndicesGeneralIter<'a>),
 }
 
 #[inline]
 pub fn new_unicode_words(s: &str) -> UnicodeWords<'_> {
     let inner = if s.is_ascii() {
-        WordsIter::Ascii(new_unicode_words_ascii(s))
+        WordsIter::Ascii(AsciiUnicodeWordsIter::new(s))
     } else {
-        WordsIter::Unicode(new_unicode_words_general(s))
+        WordsIter::Mixed(UnicodeWordsMixedIter::new(s))
     };
     UnicodeWords { inner }
 }
@@ -963,9 +1436,11 @@ pub fn new_unicode_words(s: &str) -> UnicodeWords<'_> {
 #[inline]
 pub fn new_unicode_word_indices(s: &str) -> UnicodeWordIndices<'_> {
     let inner = if s.is_ascii() {
-        IndicesIter::Ascii(new_ascii_word_bound_indices(s).filter(ascii_word_ok))
+        IndicesIter::Ascii(AsciiUnicodeWordIndicesIter::new(s))
     } else {
-        IndicesIter::Unicode(new_word_bound_indices(s).filter(unicode_word_ok))
+        IndicesIter::Unicode(UnicodeWordIndicesGeneralIter {
+            inner: new_word_bound_indices(s),
+        })
     };
     UnicodeWordIndices { inner }
 }
@@ -987,50 +1462,75 @@ pub fn new_word_bound_indices(s: &str) -> UWordBoundIndices<'_> {
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn new_ascii_word_bound_indices(s: &str) -> AsciiWordBoundIter<'_> {
     AsciiWordBoundIter::new(s)
 }
 
-#[inline]
-fn has_alphanumeric(s: &&str) -> bool {
-    use crate::tables::util::is_alphanumeric;
-
-    s.chars().any(is_alphanumeric)
-}
-
-#[inline]
-fn has_ascii_alphanumeric(s: &&str) -> bool {
-    s.chars().any(|c| c.is_ascii_alphanumeric())
-}
-
 #[inline(always)]
-fn strip_pos((_, w): (usize, &str)) -> &str {
-    w
+fn unicode_version_matches_stdlib() -> bool {
+    crate::tables::UNICODE_VERSION
+        == (
+            char::UNICODE_VERSION.0 as u64,
+            char::UNICODE_VERSION.1 as u64,
+            char::UNICODE_VERSION.2 as u64,
+        )
 }
 
 #[inline]
-fn new_unicode_words_ascii<'a>(s: &'a str) -> AsciiWordsIter<'a> {
-    new_ascii_word_bound_indices(s)
-        .map(strip_pos as fn(_) -> _)
-        .filter(has_ascii_alphanumeric)
+fn has_ascii_alphanumeric(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphanumeric() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[inline]
-fn new_unicode_words_general<'a>(s: &'a str) -> UnicodeWordsIter<'a> {
-    new_word_bounds(s).filter(has_alphanumeric)
+fn has_alphanumeric_str(s: &str) -> bool {
+    if s.is_ascii() {
+        has_ascii_alphanumeric(s.as_bytes())
+    } else if unicode_version_matches_stdlib() {
+        s.chars().any(char::is_alphanumeric)
+    } else {
+        use crate::tables::util::is_alphanumeric;
+
+        s.chars().any(is_alphanumeric)
+    }
+}
+
+#[inline]
+fn new_unicode_words_general<'a>(s: &'a str) -> UnicodeWordsGeneralIter<'a> {
+    UnicodeWordsGeneralIter::new(s)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::word::{
-        new_ascii_word_bound_indices, new_unicode_words_ascii, new_word_bound_indices,
-    };
+    use crate::word::{new_ascii_word_bound_indices, new_word_bound_indices};
     use std::string::String;
     use std::vec;
     use std::vec::Vec;
 
     use proptest::prelude::*;
+
+    #[test]
+    fn test_ascii_word_category_matches_table() {
+        use crate::tables::word as wd;
+        for b in 0u8..=127 {
+            let ch = b as char;
+            let expected = wd::word_category(ch).2;
+            let fast = super::ascii_word_category(b);
+            assert_eq!(
+                fast, expected,
+                "mismatch for ASCII byte {:#04x} ({:?})",
+                b, ch
+            );
+        }
+    }
 
     #[test]
     fn test_syriac_abbr_mark() {
@@ -1063,7 +1563,7 @@ mod tests {
     #[test]
     fn test_ascii_word_indices_various_cases() {
         let s = "Hello, world! can't e.g. var1 123,456 foo_bar example.com 127.0.0.1:9090";
-        let words: Vec<&str> = new_unicode_words_ascii(s).collect();
+        let words: Vec<&str> = super::AsciiUnicodeWordsIter::new(s).collect();
         let expected = vec![
             ("Hello"), // simple letters
             ("world"), // skip comma+space, stop at '!'
@@ -1082,6 +1582,55 @@ mod tests {
     /// Strategy that yields every code-point from NUL (0) to DEL (127).
     fn ascii_char() -> impl Strategy<Value = char> {
         (0u8..=127).prop_map(|b| b as char)
+    }
+
+    fn has_alphanumeric_reference(s: &str) -> bool {
+        use crate::tables::util::is_alphanumeric;
+
+        s.chars().any(is_alphanumeric)
+    }
+
+    fn sparse_mixed_string() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                8 => proptest::collection::vec(ascii_char(), 0..64)
+                    .prop_map(|v| v.into_iter().collect::<String>()),
+                2 => proptest::collection::vec(any::<char>().prop_filter("non-ascii", |c| !c.is_ascii()), 1..4)
+                    .prop_map(|v| v.into_iter().collect::<String>()),
+            ],
+            0..32,
+        )
+        .prop_map(|chunks| chunks.concat())
+    }
+
+    #[test]
+    fn test_unicode_words_mixed_fast_path_regressions() {
+        let cases = [
+            "verb–object",
+            "regions—in",
+            "Ænglaland",
+            "Cædmon's",
+            "naïve",
+            "əˈbaʊt",
+            "nɪˑb\u{325}",
+        ];
+
+        for s in cases {
+            let actual: Vec<&str> = super::new_unicode_words(s).collect();
+            let expected: Vec<&str> = super::new_word_bounds(s)
+                .filter(|segment| has_alphanumeric_reference(segment))
+                .collect();
+            assert_eq!(actual, expected, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn test_unicode_words_mixed_forward_then_reverse_switches_to_fallback() {
+        let mut iter = super::new_unicode_words("alpha verb–object omega");
+        assert_eq!(iter.next(), Some("alpha"));
+        assert_eq!(iter.next_back(), Some("omega"));
+        let remaining: Vec<&str> = iter.collect();
+        assert_eq!(remaining, vec!["verb", "object"]);
     }
 
     proptest! {
@@ -1109,6 +1658,94 @@ mod tests {
             let fast_rev: Vec<(usize, &str)> = new_ascii_word_bound_indices(&s).rev().collect();
             let uni_rev : Vec<(usize, &str)> = new_word_bound_indices(&s).rev().collect();
             prop_assert_eq!(fast_rev, uni_rev);
+        }
+
+        /// Fused ASCII words iterator must equal Unicode words for any ASCII input.
+        #[test]
+        fn proptest_ascii_fused_words_matches_unicode(
+            s in proptest::collection::vec(ascii_char(), 0..100)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            let fast: Vec<&str> = super::AsciiUnicodeWordsIter::new(&s).collect();
+            let uni:  Vec<&str> = super::new_word_bounds(&s)
+                .filter(|segment| has_alphanumeric_reference(segment))
+                .collect();
+            prop_assert_eq!(fast, uni);
+        }
+
+        /// Fused ASCII words iterator reverse must match forward collected and reversed.
+        #[test]
+        fn proptest_ascii_fused_words_rev_matches(
+            s in proptest::collection::vec(ascii_char(), 0..100)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            let fwd: Vec<&str> = super::AsciiUnicodeWordsIter::new(&s).collect();
+            let rev: Vec<&str> = super::AsciiUnicodeWordsIter::new(&s).rev().collect();
+            let mut fwd_rev = fwd;
+            fwd_rev.reverse();
+            prop_assert_eq!(rev, fwd_rev);
+        }
+
+        /// Fused ASCII word indices iterator must equal Unicode word indices for any ASCII input.
+        #[test]
+        fn proptest_ascii_fused_word_indices_matches_unicode(
+            s in proptest::collection::vec(ascii_char(), 0..100)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            let fast: Vec<(usize, &str)> = super::AsciiUnicodeWordIndicesIter::new(&s).collect();
+            let uni:  Vec<(usize, &str)> = super::new_word_bound_indices(&s)
+                .filter(|(_, segment)| has_alphanumeric_reference(segment))
+                .collect();
+            prop_assert_eq!(fast, uni);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+        #[test]
+        fn proptest_has_alphanumeric_matches_reference(
+            s in proptest::collection::vec(any::<char>(), 0..64)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            prop_assert_eq!(
+                super::has_alphanumeric_str(&s),
+                has_alphanumeric_reference(&s)
+            );
+        }
+
+        #[test]
+        fn proptest_unicode_words_matches_reference(
+            s in proptest::collection::vec(any::<char>(), 0..64)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            let actual: Vec<&str> = super::new_unicode_words(&s).collect();
+            let expected: Vec<&str> = super::new_word_bounds(&s)
+                .filter(|segment| has_alphanumeric_reference(segment))
+                .collect();
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn proptest_unicode_word_indices_matches_reference(
+            s in proptest::collection::vec(any::<char>(), 0..64)
+                   .prop_map(|v| v.into_iter().collect::<String>())
+        ) {
+            let actual: Vec<(usize, &str)> = super::new_unicode_word_indices(&s).collect();
+            let expected: Vec<(usize, &str)> = super::new_word_bound_indices(&s)
+                .filter(|(_, segment)| has_alphanumeric_reference(segment))
+                .collect();
+            prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn proptest_unicode_words_sparse_islands_matches_reference(
+            s in sparse_mixed_string()
+        ) {
+            let actual: Vec<&str> = super::new_unicode_words(&s).collect();
+            let expected: Vec<&str> = super::new_word_bounds(&s)
+                .filter(|segment| has_alphanumeric_reference(segment))
+                .collect();
+            prop_assert_eq!(actual, expected);
         }
     }
 }
